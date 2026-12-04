@@ -212,10 +212,18 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_run(
     _class: JClass,
     to_run: jint
 ) {
-    catch(|| {
+    catch_jni(|| {
         set_allowed_to_send_dangerous_packets(true);
         let hub_0 = HUB_0.get().expect("no packet receiver");
         let hub_1 = HUB_1.get();//may not exist, don't expect it
+        // BIOBUZZ FIX: if the previous robot thread died without consuming its kill signal (or left
+        // its interceptors installed), the next OpMode used to stop immediately / route through a
+        // dead robot. Start every run from a clean slate.
+        let mut stale = 0;
+        while crate::control::robot::Robot::kill_channel().1.try_recv().is_ok() { stale += 1; }
+        if stale > 0 { log::warn!("drained {} stale kill signal(s) before run", stale); }
+        hub_0.get_proxy().remove_interceptors();
+        if let Some(h1) = hub_1 { h1.get_proxy().remove_interceptors(); }
         let gp_channels = GAMEPAD_CHANNELS.get().expect("failed to unwrap gamepad channels");
         let telemetry = TELEMETRY.get_or_init(|| Telemetry::new(IS_RUNNING.get_or_init(|| AtomicBool::new(true))));
         let function = INITFUNC.get().expect("No initfunc!");
