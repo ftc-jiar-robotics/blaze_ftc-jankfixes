@@ -54,7 +54,7 @@ pub fn generate_read_sdk_proxy(
                         had_second_packet = true; //continue!
                     }
                 }
-                let mut lock = packets_to_watch.lock().expect("packets_to_watch unlock fail");
+                let mut lock = packets_to_watch.lock().unwrap_or_else(|e| e.into_inner());
                 log::trace!(
                     "read: searching for packet ref num {} in list. (len {})",
                     d.reference_number,

@@ -5,7 +5,7 @@ use std::panic::UnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use thread_priority::{get_current_thread_priority, set_current_thread_priority, ThreadPriority};
-use crate::{catch, get_servo_module_parent};
+use crate::{catch_io, get_servo_module_parent};
 use crate::control::hardware::LynxHub;
 
 /**
@@ -18,7 +18,7 @@ where
 {
     let (tx, rx) = unbounded::<Packet>();
     thread::spawn(move || {
-        catch(move || initial_read_thread(port, tx, running), "hw read thread");
+        catch_io(move || initial_read_thread(port, tx, running), "hw read thread");
     });
     rx
 }
@@ -71,6 +71,13 @@ where
         }
         //log::info!("read 3");
         let num_to_read = u16::from_le_bytes(reading.as_slice()[2..4].try_into().expect("could not convert bytes type"));
+        // BIOBUZZ FIX: a corrupted length (garbage during the stream handover, RS485 noise) used to
+        // panic below on `[4..num_to_read]` or block reading kilobytes. Resync instead.
+        if num_to_read < 11 || num_to_read > 1024 {
+            log::info!("bad packet length {} on wire, resyncing", num_to_read);
+            locked = false;
+            continue;
+        }
         //log::info!("reading {} bytes", num_to_read);
         if reading.len() < num_to_read as usize {
             reading.resize(num_to_read as usize, 0);
@@ -99,7 +106,10 @@ where
                     }
                 }
                 log::trace!("did read packet! pack:{:?}",packet);
-                send.send(packet).expect("failed to send to channel!");
+                if send.send(packet).is_err() {
+                    log::error!("hw read thread: nobody listening any more, exiting");
+                    return;
+                }
                 packet_num += 1;
             }
         }

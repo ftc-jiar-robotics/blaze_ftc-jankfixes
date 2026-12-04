@@ -658,7 +658,8 @@ impl CommandData for LynxI2CReadStatusQueryResponseData {
     }
     fn from_bytes(id: u16, data: &[u8], _: u8) -> Option<Self> {
         if id == (41 | RESPONSE_BIT) {
-            let len = data[1] as usize;
+            if data.len() < 2 { return None; }
+            let len = (data[1] as usize).min(data.len() - 2); // BIOBUZZ FIX: never slice past the payload
             Some(LynxI2CReadStatusQueryResponseData { i2c_status: data[0], data: Vec::from(&data[2..2+len]) })
         } else { None }
     }

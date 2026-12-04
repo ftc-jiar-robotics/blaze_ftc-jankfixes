@@ -235,8 +235,13 @@ impl Robot {
                     match data {
                         None => {}
                         Some(it) => {
-                            let mut device = i2c.lock().unwrap();
-                            data = device.maybe_consume_packet(&self, it);
+                            // BIOBUZZ FIX: a panic while parsing one I2C reply must not kill the main
+                            // robot thread (that took every other Blaze thread and the SDK with it).
+                            let mut device = i2c.lock().unwrap_or_else(|e| e.into_inner());
+                            data = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.maybe_consume_packet(&self, it))) {
+                                Ok(d) => d,
+                                Err(_) => { log::error!("i2c consumer panicked; dropping sample"); None }
+                            };
                         }
                     };
                 }

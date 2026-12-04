@@ -317,34 +317,57 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_informOfServoHub(
     }).resolve::<ThrowRuntimeExAndDefault>();
 }
 
+fn log_panic(name: &str, it: &Box<dyn std::any::Any + Send>) {
+    log::error!("error while {}!", name);
+    if let Some(s) = it.downcast_ref::<&str>() {
+        log::error!("Caught panic: {}", s);
+    } else if let Some(s) = it.downcast_ref::<String>() {
+        log::error!("Caught panic: {}", s);
+    } else {
+        log::error!("Caught unknown panic type");
+    }
+    let bt = Backtrace::capture();
+    log::error!("Backtrace:\n{:?}", bt);
+}
+
+/// Catches a panic in a non-IO thread (robot thread, java closure thread, schedulers...), logs it,
+/// and re-raises it so the thread ends.
+///
+/// BIOBUZZ FIX: this used to set `RUNNING=false`, which also killed the serial read/write threads and
+/// both SDK proxy threads. A harmless panic in any thread (e.g. the java closure thread on every stop)
+/// then left the FTC SDK writing into dead channels -> `SendError` panic in `BlazeFTC.write` ->
+/// hub marked unresponsive until app restart. The IO layer is now only torn down by [catch_io].
 pub(crate) fn catch<F, R>(func: F, name: &str) -> R where F: FnOnce() -> R + UnwindSafe {
-    let result = catch_unwind(func);
-    match result {
-        Ok(it) => {it}
+    match catch_unwind(func) {
+        Ok(it) => it,
         Err(it) => {
-            log::error!("error while {}!", name);
-            log::info!("error while {}!", name);
-            if let Some(s) = it.downcast_ref::<&str>() {
-                log::error!("Caught panic: {}", s);
-                log::info!("Caught panic: {}", s)
-            } else if let Some(s) = it.downcast_ref::<String>() {
-                log::error!("Caught panic: {}", s);
-                log::info!("Caught panic: {}", s);
-            } else {
-                log::error!("Caught unknown panic type");
-                log::info!("Caught unknown panic type");
-            }
+            log_panic(name, &it);
+            panic::resume_unwind(it)
+        }
+    }
+}
 
-            // Capture a backtrace
-            let bt = Backtrace::capture();
-            log::error!("Backtrace:\n{:?}", bt);
-            log::info!("Backtrace:\n{:?}", bt);
+/// Catches a panic in one of the low-level serial IO threads. If those die nothing can talk to the
+/// hub anyway, so the rest of the IO layer is shut down.
+pub(crate) fn catch_io<F>(func: F, name: &str) where F: FnOnce() + UnwindSafe {
+    if let Err(it) = catch_unwind(func) {
+        log_panic(name, &it);
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
 
-            RUNNING.store(false, Ordering::SeqCst);//uhh just kill it idk
-
-            sleep(Duration::from_secs(2));
-
-            panic!("Failure while: {}", name);
+/// Catches a panic at a JNI boundary that the FTC SDK calls on its own (write, motor power...).
+/// Never re-panics and never blocks: the SDK sees a lost packet and retransmits / times out normally,
+/// instead of getting `RuntimeException: Rust panic` and marking the hub unresponsive.
+pub(crate) fn catch_jni<F, R>(func: F, name: &str) -> R where F: FnOnce() -> R + UnwindSafe, R: Default {
+    catch_jni_or(func, name, R::default())
+}
+pub(crate) fn catch_jni_or<F, R>(func: F, name: &str, default: R) -> R where F: FnOnce() -> R + UnwindSafe {
+    match catch_unwind(func) {
+        Ok(it) => it,
+        Err(it) => {
+            log_panic(name, &it);
+            default
         }
     }
 }
@@ -356,7 +379,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_write(
     _connection_number: jint//we *should* be able to just use the packet's id, but I'm keeping this just in case
 ) {
     env.with_env(|env| -> Result<_, jni::errors::Error> {
-        catch(|| {
+        catch_jni_or(|| {
             log::trace!("writing...");
             let bytes: Vec<u8> = env.convert_byte_array(buffer).unwrap();
             log::trace!("Received data from java! (len={})", bytes.len());
@@ -382,7 +405,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_write(
                 log::info!("got packet {:?} for unknown destination! h0:{:?}, h1:{:?}", it, hub_0, HUB_1.get());
             } else {log::info!("could not deserialize packet from java!");}
             Ok(())
-        }, "write function")
+        }, "write function", Ok(()))
     }).resolve::<ThrowRuntimeExAndDefault>();
 }
 #[unsafe(no_mangle)]
@@ -456,7 +479,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_sendProperty(
 pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_setMotorPower(
     _env: EnvUnowned, _class: JClass, module: jint, port: jint, power: jdouble
 ) {
-    catch(|| {
+    catch_jni(|| {
         [&HUB_0, &HUB_1].into_iter().for_each(move |it| {
             if let Some(it) = it.get() {
                 if it.module.module_addr == module as u8 {
@@ -472,7 +495,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_setMotorPower(
 pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_setMotorPowers(
     _env: EnvUnowned, _class: JClass, module: jint, power0: jdouble, power1: jdouble, power2: jdouble, power3: jdouble
 ) {
-    catch(|| {
+    catch_jni(|| {
         if module == 0 {
             HUB_0.get().unwrap().send_motor_commands([power0, power1, power2, power3])
         } else {
@@ -519,8 +542,11 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_read(
 pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_close(_env: EnvUnowned, _class: JClass) {
     log::info!("trying to stop...");
     set_allowed_to_send_dangerous_packets(false);
-    KILL_CHANNEL.get().expect("could not access kill channel???")
-        .0.send(()).expect("could not send kill message???");
+    // BIOBUZZ FIX: never panic across this extern fn (that aborts the whole RC app).
+    match KILL_CHANNEL.get() {
+        Some(ch) => { if let Err(e) = ch.0.send(()) { log::error!("could not send kill message: {:?}", e); } }
+        None => log::error!("close() called before kill channel existed"),
+    }
     log::info!("sent stop command");
 }
 

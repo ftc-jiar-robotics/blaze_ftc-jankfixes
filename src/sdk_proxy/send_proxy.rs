@@ -87,7 +87,7 @@ fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, curren
             if packets.is_empty() {
                 return;
             }
-            to_write.send(packets).unwrap();
+            if to_write.send(packets).is_err() { log::error!("hw write thread gone; dropping packets"); }
         }
         recv(ftcsdk_rx) -> msg => {
             let mut packet = msg.expect("could not receive from ftcsdk tx");
@@ -109,9 +109,14 @@ fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, curren
             packet.reference_number = transform.new_id;
             packet.message_number = transform.new_id; //TODO: determine if this is... a good idea
             packet.checksum = packet.checksum(); //set checksum whoops
-            let mut lock = packets_to_watch.lock().unwrap();
-            lock.push(transform);
-            to_write.send(packet.into()).unwrap();
+            {
+                let mut lock = packets_to_watch.lock().unwrap_or_else(|e| e.into_inner());
+                // BIOBUZZ FIX: bound the list. Replies that never come back (lost RS485 / I2C frames)
+                // used to accumulate forever and could match a later packet with a reused id.
+                lock.retain(|t| t.new_id != transform.new_id && t.sent_time.elapsed() < std::time::Duration::from_secs(2));
+                lock.push(transform);
+            }
+            if to_write.send(packet.into()).is_err() { log::error!("hw write thread gone; dropping SDK packet"); }
         }
     };
 }

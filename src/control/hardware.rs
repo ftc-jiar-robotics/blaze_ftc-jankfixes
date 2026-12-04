@@ -112,7 +112,7 @@ impl LynxHub {
             if w.0.is_full() {
                 log::info!("already have data in rs485 unblocker!")
             } else {
-                w.0.send(()).expect("could not send rs485 unblocker");
+                let _ = w.0.try_send(());
             }
             log::trace!("notify all called! is full? {}", w.0.is_full());
             self.last_packet_rec.swap((pack.clone(), Instant::now()));
@@ -121,23 +121,32 @@ impl LynxHub {
     pub fn notify_send_packet(&'static self, pck: &Packet) {
         if let Some(w) = &self.is_over_rs {
             log::trace!("maybe going to wait on rs485, nm:{}, data:{}", pck.message_number, pck.payload_data);
-            match w.1.recv_timeout(Duration::from_millis(25)) {
-                Ok(_) => {}
-                Err(it) => {
-                    let last_reset = self.last_lockout_reset.swap(Instant::now());
-                    let last = self.last_packet.get_ref();
-                    let last_rec = self.last_packet_rec.get_ref();
-                    log::info!("Error trying to send on RS485! {}, us: {}, last packet: {}, elapsed: {} ms, last packet rec: {}, elapsed: {}", it, pck, last.0, last.1.elapsed().as_millis(), last_rec.0, last_rec.1.elapsed().as_millis());
-                    if last_reset.elapsed().as_millis() > 25 {
-                        log::info!("just continuing despite lockout! check:{}", pck.checksum)
-                        //Just continue. The packet will be written to the line.
-                    } else {
-                        log::info!("last reset recent. Going into another notify send loop. check:{}", pck.checksum);
-                        self.notify_send_packet(pck);
-                        return;
+            // BIOBUZZ FIX (RS485 livelock): this used to stamp `last_lockout_reset = now` on *every*
+            // timeout and then recurse if the previous stamp was < 25 ms old. Two senders timing out
+            // (e.g. Blaze motor write + SDK-proxied GetADC) kept refreshing each other's window and
+            // retried forever (862x in one log), starving the Control Hub's I2C (Pinpoint) until the
+            // RC app watchdog relaunched. Now: bounded loop, and the stamp only moves when a sender
+            // actually force-proceeds onto the line.
+            const MAX_WAITS: u32 = 3;
+            let mut waits = 0u32;
+            loop {
+                match w.1.recv_timeout(Duration::from_millis(25)) {
+                    Ok(_) => break,
+                    Err(it) => {
+                        waits += 1;
+                        let forced_recently = self.last_lockout_reset.get_ref().elapsed().as_millis() <= 25;
+                        if forced_recently && waits < MAX_WAITS {
+                            log::debug!("rs485 line recently force-used; waiting again ({}/{}) check:{}", waits, MAX_WAITS, pck.checksum);
+                            continue;
+                        }
+                        self.last_lockout_reset.swap(Instant::now());
+                        let last = self.last_packet.get_ref();
+                        let last_rec = self.last_packet_rec.get_ref();
+                        log::info!("RS485 lockout timeout ({}), us: {}, last packet: {}, elapsed: {} ms, last packet rec: {}, elapsed: {}; continuing after {} waits. check:{}", it, pck, last.0, last.1.elapsed().as_millis(), last_rec.0, last_rec.1.elapsed().as_millis(), waits, pck.checksum);
+                        break; //Just continue. The packet will be written to the line.
                     }
                 }
-            };
+            }
             log::trace!("done waiting on rs485, nm:{}", pck.message_number);
             self.last_packet.swap((pck.clone(), Instant::now()));
         }
@@ -154,7 +163,7 @@ impl LynxHub {
         log::trace!("waiting for packet: d:{} --- {}", packet.dest_module_addr, packet);
         self.notify_send_packet(&packet);
         log::trace!("done waiting for packet: {:?}", packet.dest_module_addr);
-        self.sender.send(packet.into()).expect("could not send packet in hub!");
+        if let Err(e) = self.sender.send(packet.into()) { log::error!("hub write thread gone, dropping packet: {:?}", e); }
     }
     pub fn send_packet(&'static self, packet: Packet) -> u8 {
         let (packet, num) = self.prepare_send_packet(packet);
@@ -176,7 +185,7 @@ impl LynxHub {
             return None
         }
         self.prepare_send_packets(&mut packets);
-        self.sender.send(packets).expect("could not send packets in hub!");
+        if let Err(e) = self.sender.send(packets) { log::error!("hub write thread gone, dropping packets: {:?}", e); }
         Some(())
     }
     pub fn get_proxy(&'static self) -> &'static Proxy {

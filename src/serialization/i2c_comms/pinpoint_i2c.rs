@@ -22,7 +22,8 @@ pub struct PinpointI2C {
     bus: u8,
     i2c_addr: u8,
     packets_in_flight: Arc<Mutex<Vec<u8>>>,
-    pub mistake_alert_sender: Option<Sender<Instant>>
+    pub mistake_alert_sender: Option<Sender<Instant>>,
+    nacks: Arc<std::sync::atomic::AtomicU32>,
 }
 impl I2CDevice<PinpointSnapshot, PinpointRegister> for PinpointI2C {
     fn get_location(&self) -> (&'static LynxHub, u8, u8) {
@@ -36,6 +37,19 @@ impl I2CDevice<PinpointSnapshot, PinpointRegister> for PinpointI2C {
     fn get_read_mode(&self) -> u8 {
         0
     }
+
+    fn expected_len(&self) -> usize { 40 }
+
+    fn restart_transaction(&self) {
+        // Scheduled mode re-fires on its own every period; only the response-driven chain needs a kick,
+        // otherwise one bad read stops Pinpoint updates for the rest of the OpMode.
+        if self.mistake_alert_sender.is_none() {
+            self.packets_in_flight.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.fire_bulk_read_request();
+        }
+    }
+
+    fn nack_counter(&self) -> Option<&std::sync::atomic::AtomicU32> { Some(&self.nacks) }
 }
 impl PinpointI2C {
     const IN_TO_MM: f32 = 25.4;
@@ -45,7 +59,8 @@ impl PinpointI2C {
             bus,
             i2c_addr,
             packets_in_flight: Arc::new(Mutex::new(vec![])),
-            mistake_alert_sender: None
+            mistake_alert_sender: None,
+            nacks: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
     fn get_2nd_delay() -> Option<u64> {
@@ -87,6 +102,7 @@ impl PinpointI2C {
             i2c_addr: self.i2c_addr,
             packets_in_flight: self.packets_in_flight.clone(),
             mistake_alert_sender: None,
+            nacks: self.nacks.clone(),
         };
         Box::new(move || {
             pin.fire_bulk_read_request();
@@ -165,16 +181,18 @@ pub struct PinpointSnapshot {
 impl PinpointSnapshot {
     const MM_TO_IN: f32 = 1f32/25.4f32;
     fn new(data: &[u8]) -> PinpointSnapshot {
-        let device_status = i32::from_le_bytes(data[0..4].try_into().unwrap());
-        let loop_time = i32::from_le_bytes(data[4..8].try_into().unwrap());
-        let x_encoder_position = i32::from_le_bytes(data[8..12].try_into().unwrap());
-        let y_encoder_position = i32::from_le_bytes(data[12..16].try_into().unwrap());
-        let x_position = f32::from_le_bytes(data[16..20].try_into().unwrap()) * Self::MM_TO_IN;
-        let y_position = f32::from_le_bytes(data[20..24].try_into().unwrap()) * Self::MM_TO_IN;
-        let heading = f32::from_le_bytes(data[24..28].try_into().unwrap());
-        let x_velocity = f32::from_le_bytes(data[28..32].try_into().unwrap()) * Self::MM_TO_IN;
-        let y_velocity = f32::from_le_bytes(data[32..36].try_into().unwrap()) * Self::MM_TO_IN;
-        let h_velocity = f32::from_le_bytes(data[36..40].try_into().unwrap());
+        // BIOBUZZ FIX: never panic on a short buffer (missing words read as 0).
+        let w = |i: usize| -> [u8; 4] { data.get(i..i + 4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]) };
+        let device_status = i32::from_le_bytes(w(0));
+        let loop_time = i32::from_le_bytes(w(4));
+        let x_encoder_position = i32::from_le_bytes(w(8));
+        let y_encoder_position = i32::from_le_bytes(w(12));
+        let x_position = f32::from_le_bytes(w(16)) * Self::MM_TO_IN;
+        let y_position = f32::from_le_bytes(w(20)) * Self::MM_TO_IN;
+        let heading = f32::from_le_bytes(w(24));
+        let x_velocity = f32::from_le_bytes(w(28)) * Self::MM_TO_IN;
+        let y_velocity = f32::from_le_bytes(w(32)) * Self::MM_TO_IN;
+        let h_velocity = f32::from_le_bytes(w(36));
         PinpointSnapshot {
             device_status,
             loop_time,

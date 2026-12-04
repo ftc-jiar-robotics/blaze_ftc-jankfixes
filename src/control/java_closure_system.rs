@@ -304,7 +304,16 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
                     while !data_rx.is_empty() {
                         msg = data_rx.recv();
                     }
-                    let msg: T = msg.unwrap();
+                    // BIOBUZZ FIX: on stop the robot thread drops the data sender; crossbeam may pick this
+                    // arm instead of kill_rx. That used to panic (RecvError) on many stops.
+                    let msg: T = match msg {
+                        Ok(it) => it,
+                        Err(_) => {
+                            log::info!("java thread data channel closed; exiting");
+                            running = false;
+                            continue;
+                        }
+                    };
                     let in_bytes = msg.into();
                     let in_bytes: Vec<jbyte> = in_bytes.into_iter().map(|it| it as jbyte).collect();
                     arr.set_region(env, 0, in_bytes.as_slice())

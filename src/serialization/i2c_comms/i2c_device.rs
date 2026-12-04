@@ -53,15 +53,26 @@ pub trait I2CDevice<T, R> : Send + Sync + UnwindSafe + RefUnwindSafe where R: In
         self.write_data(register.into(), &number.to_le_bytes_vec())
     }
     fn get_packet_utils(&self) -> (&Arc<Mutex<Vec<u8>>>, &Option<Sender<Instant>>);
+    /// Minimum number of bytes a valid read must contain. Shorter reads (I2C NACK / bus error,
+    /// which the hub reports with a zero-length payload) are dropped instead of parsed.
+    fn expected_len(&self) -> usize { 0 }
+    /// Restart the whole read transaction after a bad read or too many NACKs. Default: query again.
+    fn restart_transaction(&self) { self.fire_read(); }
+    /// Consecutive NACK counter, if the device tracks one.
+    fn nack_counter(&self) -> Option<&std::sync::atomic::AtomicU32> { None }
     fn add_pif(&self, id: u8) {
         let (packets_in_flight, _) = self.get_packet_utils();
         log::trace!("adding pif {}", id);
-        let mut pif = packets_in_flight.lock().expect("could not lock pif list");
+        let mut pif = packets_in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        pif.retain(|&x| x != id);
+        // BIOBUZZ FIX: ids of lost replies used to pile up forever and match unrelated later packets
+        // (message numbers wrap at 255 and are shared with SDK traffic).
+        if pif.len() >= 4 { pif.remove(0); }
         pif.push(id);
     }
     fn is_pif(&self, id: u8) -> bool {
         let (packets_in_flight, _) = self.get_packet_utils();
-        let mut pif = packets_in_flight.lock().expect("could not lock i2c pif list 0");
+        let mut pif = packets_in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(index) = pif.iter().position(|&x| x == id) {
             pif.remove(index);
             true
@@ -76,6 +87,14 @@ pub trait I2CDevice<T, R> : Send + Sync + UnwindSafe + RefUnwindSafe where R: In
                     let resp = if let Command::LynxCommand(it) = packet.payload_data && let LynxCommand::LynxI2CReadStatusQueryResponse(it) = it.command {
                         it
                     } else {panic!("wierdness has happened")};
+                    if resp.data.len() < self.expected_len() {
+                        // BIOBUZZ FIX (Issue 2): this used to be parsed anyway -> `range end index 4 out
+                        // of range for slice of length 0` on the main robot thread, which took down Blaze.
+                        log::warn!("i2c bad read: status {} len {} (want {}); retrying", resp.i2c_status, resp.data.len(), self.expected_len());
+                        self.restart_transaction();
+                        return I2CDeviceResult::Nack("bad i2c read".to_string());
+                    }
+                    if let Some(c) = self.nack_counter() { c.store(0, std::sync::atomic::Ordering::Relaxed); }
                     let mode = self.get_read_mode();
                     let data = T::from((mode, resp.data));
                     //log::trace!("i2c packet {} was data! {:?}", packet.reference_number, data);
@@ -90,7 +109,16 @@ pub trait I2CDevice<T, R> : Send + Sync + UnwindSafe + RefUnwindSafe where R: In
                     log::trace!("Got i2c NACK, warning scheduler to slow down.");
                     let _ = channel.send(Instant::now().add(Duration::from_millis(3)));
                 }
-                self.fire_read();
+                // BIOBUZZ FIX: an endless NACK loop (stuck bus / "no results pending") used to re-query
+                // forever. After a few in a row, restart the whole transaction instead.
+                let nacks = self.nack_counter().map(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1).unwrap_or(0);
+                if nacks >= 25 {
+                    log::warn!("i2c: {} NACKs in a row, restarting transaction", nacks);
+                    if let Some(c) = self.nack_counter() { c.store(0, std::sync::atomic::Ordering::Relaxed); }
+                    self.restart_transaction();
+                } else {
+                    self.fire_read();
+                }
                 return I2CDeviceResult::Nack(reason.to_string())
             } else if let Command::Ack(_) = &packet.payload_data {
                 log::trace!("got i2c PIF {} w/ ACK", packet.reference_number);

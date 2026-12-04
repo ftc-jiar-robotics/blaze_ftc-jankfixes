@@ -56,19 +56,27 @@ impl Proxy {
     ///returns whether the packet was actually sent
     pub fn write(&self, packet: Packet, wait: Option<&'static LynxHub>) -> bool {
         log::trace!("data from java received! ref num:{}", packet.reference_number);
-        let mut lock = self.interceptors.lock().unwrap();
         let mut packet = Some(packet);
-        for interceptor in lock.iter_mut() {
-            if let Some(pack) = packet {
-                //this may return None and swallow the packet
-                packet = interceptor.intercept(pack, &self.sdk_receive_input);
-            } else { continue; }
+        {
+            // BIOBUZZ FIX: recover from poisoning and drop the guard before blocking on RS485 / sending,
+            // so a failure here can never poison the interceptor list for every later SDK write.
+            let mut lock = self.interceptors.lock().unwrap_or_else(|e| e.into_inner());
+            for interceptor in lock.iter_mut() {
+                if let Some(pack) = packet {
+                    //this may return None and swallow the packet
+                    packet = interceptor.intercept(pack, &self.sdk_receive_input);
+                } else { continue; }
+            }
         }
         if let Some(pack) = packet {
             if let Some(wait) = wait {
                 wait.notify_send_packet(&pack);
             }
-            self.sdk_send.send(pack).unwrap();
+            if let Err(e) = self.sdk_send.send(pack) {
+                // write proxy thread is gone. Behave like a lost packet; the SDK will time out / retransmit.
+                log::error!("sdk write proxy gone ({:?}); dropping SDK packet", e);
+                return false;
+            }
             true
         } else {false}
     }
@@ -129,10 +137,10 @@ impl Proxy {
         temp
     }
     pub(crate) fn add_interceptor(&self, interceptor: Box<dyn Interceptor>) {
-        self.interceptors.lock().unwrap().push(interceptor);
+        self.interceptors.lock().unwrap_or_else(|e| e.into_inner()).push(interceptor);
     }
     pub(crate) fn remove_interceptors(&self) {
-        self.interceptors.lock().expect("could not lock interceptors").clear();
+        self.interceptors.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 impl Debug for Proxy {

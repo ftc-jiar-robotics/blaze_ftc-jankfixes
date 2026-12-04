@@ -94,8 +94,14 @@ impl Packet {
             //check 0,1
             return None;
         }
+        if data.len() < 11 {
+            return None;
+        }
         let len_bytes = data[2..4].try_into().expect("could not convert bytes type 0");
         let len = u16::from_le_bytes(len_bytes); //2,3
+        if (len as usize) < 11 || (len as usize) > data.len() {
+            return None; // BIOBUZZ FIX: malformed length -> drop instead of panicking
+        }
         let dest_module_addr = u8::from_le_bytes([data[4]]); //4
         let src_module_addr = u8::from_le_bytes([data[5]]); //5
         let message_number = u8::from_le_bytes([data[6]]); //6

@@ -21,7 +21,7 @@ where
 {
     let (write_sender, write_receiver) = unbounded::<Packets>();
     thread::spawn(move || {
-        catch(move || {
+        crate::catch_io(move || {
             {
                 let core_ids = core_affinity::get_core_ids().unwrap();
                 let worked = core_affinity::set_for_current(core_ids[1]);
