@@ -546,10 +546,24 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_read(
     }).resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// BIOBUZZ addition: `dev.anygeneric.blazeftc.BlazePose.setPinpointPose(float, float, float, int)`.
+/// Queue a Pinpoint pose (inches, inches, radians). It's applied as an offset on the next sample and
+/// never blocks or touches I2C. `epoch` is echoed back with every later sample.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazePose_setPinpointPose(
+    _env: EnvUnowned, _class: JClass, x_in: jni::sys::jfloat, y_in: jni::sys::jfloat, h_rad: jni::sys::jfloat, epoch: jint
+) {
+    catch_jni(|| {
+        crate::control::java_closure_system::request_pinpoint_pose(
+            crate::control::java_closure_system::PinpointPoseRequest { x_in, y_in, h_rad, epoch: epoch as u32 });
+    }, "set pinpoint pose from java");
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_close(_env: EnvUnowned, _class: JClass) {
     log::info!("trying to stop...");
     set_allowed_to_send_dangerous_packets(false);
+    crate::control::java_closure_system::clear_pinpoint_pose_request();
     // BIOBUZZ FIX: never panic across this extern fn (that aborts the whole RC app).
     match KILL_CHANNEL.get() {
         Some(ch) => { if let Err(e) = ch.0.send(()) { log::error!("could not send kill message: {:?}", e); } }

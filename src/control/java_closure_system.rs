@@ -19,12 +19,81 @@ use crate::serialization::lynx_commands::lynx_commands::{LynxGetBulkDataCommandD
 use crate::telemetry::telemetry::{get_allowed_to_send_dangerous_packets, get_class_loader, load_class};
 use crate::threads::repeating_scheduler::Order;
 
+// ---------------------------------------------------------------------------------------------
+// Pinpoint setPose (BIOBUZZ addition)
+//
+// Java queues a target pose (inches, inches, radians) with `BlazePose.setPinpointPose`. On the next
+// Pinpoint sample the handler below computes a rigid offset that maps that raw sample onto the
+// target, then applies the offset to every later sample (pose and field-frame velocity) before they
+// reach Java. Nothing is written to the Pinpoint over I2C, so this never blocks, never collides with
+// an in-flight bulk read, and takes effect on the very next sample.
+//
+// Every sample sent to Java carries the epoch of the last applied request as 4 extra LE bytes after
+// the 40-byte snapshot. The stock Kotlin parser reads fixed offsets and ignores them. Our Java
+// localizer uses them to drop samples taken before its latest setPose, so the pose never jumps back.
+// ---------------------------------------------------------------------------------------------
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PinpointPoseRequest { pub x_in: f32, pub y_in: f32, pub h_rad: f32, pub epoch: u32 }
+static PINPOINT_POSE_REQUEST: std::sync::Mutex<Option<PinpointPoseRequest>> = std::sync::Mutex::new(None);
+pub(crate) fn request_pinpoint_pose(req: PinpointPoseRequest) {
+    log::info!("pinpoint setPose requested: {:?}", req);
+    *PINPOINT_POSE_REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(req);
+}
+pub(crate) fn clear_pinpoint_pose_request() {
+    PINPOINT_POSE_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+fn take_pinpoint_pose_request() -> Option<PinpointPoseRequest> {
+    PINPOINT_POSE_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+fn wrap_angle(a: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let mut a = a % tau;
+    if a > std::f32::consts::PI { a -= tau } else if a <= -std::f32::consts::PI { a += tau }
+    a
+}
+/// out = R(dh) * raw + (dx, dy); heading + dh. Velocities are field-frame, so they rotate too.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct PoseOffset { dx: f32, dy: f32, dh: f32 }
+impl PoseOffset {
+    fn solve(raw: &PinpointSnapshot, req: &PinpointPoseRequest) -> PoseOffset {
+        let dh = wrap_angle(req.h_rad - raw.heading);
+        let (s, c) = dh.sin_cos();
+        PoseOffset {
+            dx: req.x_in - (c * raw.x_position - s * raw.y_position),
+            dy: req.y_in - (s * raw.x_position + c * raw.y_position),
+            dh,
+        }
+    }
+    fn apply(&self, raw: &PinpointSnapshot) -> PinpointSnapshot {
+        if *self == PoseOffset::default() { return *raw; }
+        let (s, c) = self.dh.sin_cos();
+        let mut out = *raw;
+        out.x_position = c * raw.x_position - s * raw.y_position + self.dx;
+        out.y_position = s * raw.x_position + c * raw.y_position + self.dy;
+        out.heading = wrap_angle(raw.heading + self.dh);
+        out.x_velocity = c * raw.x_velocity - s * raw.y_velocity;
+        out.y_velocity = s * raw.x_velocity + c * raw.y_velocity;
+        out
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PinpointSample { snapshot: PinpointSnapshot, epoch: u32 }
+impl Into<Vec<u8>> for PinpointSample {
+    fn into(self) -> Vec<u8> {
+        let mut v = self.snapshot.to_bytes();
+        v.extend_from_slice(&self.epoch.to_le_bytes());
+        v
+    }
+}
+
 pub struct JNICrossPinpointHandler {
-    snapshot_tx: Sender<PinpointSnapshot>,
+    snapshot_tx: Sender<PinpointSample>,
     resend_rx: Receiver<bool>,
     sending: bool,
     datas: usize,
     scheduled: bool,
+    offset: PoseOffset,
+    epoch: u32,
 }
 impl I2CDeviceHandler<PinpointI2C, PinpointSnapshot, PinpointRegister> for JNICrossPinpointHandler {
     fn handle(&mut self, _: &Robot, device: &mut Box<PinpointI2C>, data: &PinpointSnapshot) {
@@ -35,7 +104,14 @@ impl I2CDeviceHandler<PinpointI2C, PinpointSnapshot, PinpointRegister> for JNICr
         if self.sending && !self.scheduled {
             device.fire_bulk_read_request();
         }
-        if let Err(it) =  self.snapshot_tx.send((*data).clone()) {
+        if let Some(req) = take_pinpoint_pose_request() {
+            self.offset = PoseOffset::solve(data, &req);
+            self.epoch = req.epoch;
+            log::info!("pinpoint setPose applied: raw ({:.2}, {:.2}, {:.3}) -> target ({:.2}, {:.2}, {:.3}), offset {:?}, epoch {}",
+                data.x_position, data.y_position, data.heading, req.x_in, req.y_in, req.h_rad, self.offset, self.epoch);
+        }
+        let sample = PinpointSample { snapshot: self.offset.apply(data), epoch: self.epoch };
+        if let Err(it) =  self.snapshot_tx.send(sample) {
             log::info!("snapshot tx null!!! ignoring... {}", it);
             self.sending = false;
         }
@@ -91,7 +167,7 @@ impl JNICrossPinpointHandler {
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
         spawn_java_thread(name, resend_tx, snapshot_rx, kill_rx);
-        JNICrossPinpointHandler { snapshot_tx, resend_rx, sending: true, datas: 0, scheduled }
+        JNICrossPinpointHandler { snapshot_tx, resend_rx, sending: true, datas: 0, scheduled, offset: PoseOffset::default(), epoch: 0 }
     }
 }
 
@@ -290,7 +366,7 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
         .new_string(name)
         .expect("could not create java string - pinpoint jni");
 
-    let arr = env.byte_array_from_slice(&vec![0b0; 40])
+    let arr = env.byte_array_from_slice(&vec![0b0; 44]) // 40-byte snapshot + 4-byte pose epoch
         .expect("could not create java bytes - pinpoint jni");
     let mut running = true;
     while running {
