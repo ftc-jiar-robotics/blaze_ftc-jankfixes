@@ -222,6 +222,19 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_run(
         let mut stale = 0;
         while crate::control::robot::Robot::kill_channel().1.try_recv().is_ok() { stale += 1; }
         if stale > 0 { log::warn!("drained {} stale kill signal(s) before run", stale); }
+        // BIOBUZZ FIX: drain leftover responses (e.g. in-flight bulk reads from the prior OpMode)
+        // before firing new requests, so stale replies cannot multiply the in-flight packet count.
+        let mut drained_h0 = 0usize;
+        while hub_0.receiver.try_recv().is_ok() { drained_h0 += 1; }
+        let mut drained_h1 = 0usize;
+        if let Some(h1) = hub_1 {
+            if h1.is_over_rs.is_none() {
+                while h1.receiver.try_recv().is_ok() { drained_h1 += 1; }
+            }
+        }
+        if drained_h0 > 0 || drained_h1 > 0 {
+            log::warn!("drained stale hub packets before run (h0={}, h1={})", drained_h0, drained_h1);
+        }
         hub_0.get_proxy().remove_interceptors();
         if let Some(h1) = hub_1 { h1.get_proxy().remove_interceptors(); }
         let gp_channels = GAMEPAD_CHANNELS.get().expect("failed to unwrap gamepad channels");
@@ -564,6 +577,8 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_close(_env: EnvUnow
     log::info!("trying to stop...");
     set_allowed_to_send_dangerous_packets(false);
     crate::control::java_closure_system::clear_pinpoint_pose_request();
+    // BIOBUZZ FIX: stop bulk-read re-arming immediately before the reactor thread wakes on KILL_CHANNEL.
+    crate::control::robot::Robot::is_running().store(false, Ordering::SeqCst);
     // BIOBUZZ FIX: never panic across this extern fn (that aborts the whole RC app).
     match KILL_CHANNEL.get() {
         Some(ch) => { if let Err(e) = ch.0.send(()) { log::error!("could not send kill message: {:?}", e); } }

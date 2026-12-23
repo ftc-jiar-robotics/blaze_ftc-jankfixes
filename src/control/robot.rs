@@ -201,6 +201,19 @@ impl Robot {
                 for i in &self.on_kill_handlers {
                     i.lock().unwrap().on_kill(&self);
                 }
+                // BIOBUZZ FIX: drain any already-queued hub responses on stop so they cannot
+                // carry over into the next OpMode and inflate the in-flight bulk-read count.
+                let mut drained_h0 = 0usize;
+                while self.hub_0.receiver.try_recv().is_ok() { drained_h0 += 1; }
+                let mut drained_h1 = 0usize;
+                if let Some(hub) = &self.hub_1 {
+                    if hub.is_over_rs.is_none() {
+                        while hub.receiver.try_recv().is_ok() { drained_h1 += 1; }
+                    }
+                }
+                if drained_h0 > 0 || drained_h1 > 0 {
+                    log::info!("drained stale hub packets on stop (h0={}, h1={})", drained_h0, drained_h1);
+                }
                 reset_properties();
             }
         }

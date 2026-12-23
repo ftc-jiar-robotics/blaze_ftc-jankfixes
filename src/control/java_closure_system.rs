@@ -262,12 +262,15 @@ impl BulkReadHandler for JNICrossBulkReadHandler {
             log::info!("got a br data! {}", self.datas)
         }
         handle_keep_sending(&self.resend_rx, &mut self.sending);
+        if !Robot::is_running().load(std::sync::atomic::Ordering::SeqCst) {
+            self.sending = false;
+        }
+        if let Err(it) = self.bulk_data_tx.send((*data).clone()) {
+            log::info!("snapshot tx null!!! stopping bulk reads... {}", it);
+            self.sending = false;
+        }
         if self.sending && !self.scheduled {
             self.hub.send_bulk_read();
-        }
-        if let Err(it) =  self.bulk_data_tx.send((*data).clone()) {
-            log::info!("snapshot tx null!!! ignoring... {}", it);
-            //self.sending = false;
         }
         self.datas += 1;
     }
@@ -332,11 +335,8 @@ fn handle_keep_sending(resend_rx: &Receiver<bool>, sending: &mut bool) {
         }
         Err(it) => {
             if it.is_disconnected() {
-                //if not disconnected it errored because there's nothing in the channel
-                //on the other hand. if the channel was dc normally, it should have had a normal
-                //false in it which would get processed first so we can ignore this error
-                log::info!("resend_rx null! err: {} ignore", it);
-                //self.sending = false;
+                log::info!("resend_rx disconnected; stopping bulk reads ({})", it);
+                *sending = false;
             }
         }
     }
