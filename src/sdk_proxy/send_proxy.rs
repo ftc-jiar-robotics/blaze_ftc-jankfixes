@@ -28,11 +28,11 @@ fn register_packet_0(current_things: &mut MutexGuard<Vec<Instant>>) -> u8 {
     x as u8
 }
 pub(crate) fn register_packet(mg: &MessageList) -> u8 {
-    let mut current_things = mg.lock().expect("could not lock MessageList");
+    let mut current_things = mg.lock().unwrap_or_else(|e| e.into_inner());
     register_packet_0(&mut current_things)
 }
 pub(crate) fn register_packets(mg: &MessageList, num: u8) -> Vec<u8> {
-    let mut current_things = mg.lock().expect("could not lock MessageList");
+    let mut current_things = mg.lock().unwrap_or_else(|e| e.into_inner());
     let mut numbers = Vec::with_capacity(num as usize);
     for _ in 0..num {
         numbers.push(register_packet_0(&mut current_things));
@@ -76,7 +76,7 @@ pub fn generate_write_sdk_proxy(
     (regular_tx, ftcsdk_tx, current_things_old)
 }
 
-fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, current_things: &Arc<Mutex<Vec<Instant>>>, to_write: &Sender<Packets>, packets_to_watch: &Arc<Mutex<Vec<IdTransform>>>) {
+fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, _current_things: &Arc<Mutex<Vec<Instant>>>, to_write: &Sender<Packets>, _packets_to_watch: &Arc<Mutex<Vec<IdTransform>>>) {
     select! {
         recv(regular_rx) -> msg => {
             log::trace!("ftc write proxy: got our packet");
@@ -91,31 +91,15 @@ fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, curren
         }
         recv(ftcsdk_rx) -> msg => {
             let mut packet = msg.expect("could not receive from ftcsdk tx");
-            log::trace!("ftc write proxy: got FTC packet, msg num:{}, ref num:{}", packet.message_number, packet.reference_number);
-            let x = register_packet(&current_things);
-            let transform = IdTransform {
-                old_id: packet.message_number,
-                new_id: x,
-                old_pack_id: packet.packet_id,
-                old_pack: packet.clone(),
-                sent_time: Instant::now()
-            }; //TODO: ok. this should be ref num but we're testing with msg num
+            // Proxy::write already allocated `new_id`, registered the IdTransform, armed
+            // the RS485 gate with `new_id`, and rewrote the packet headers.
+            packet.checksum = packet.checksum();
             log::trace!(
-                "rewriting ftc packet: old ref:{}, old id:{}, new ref:{}",
-                packet.reference_number,
+                "ftc write proxy: forwarding rewritten FTC packet, dest:{}, msg num:{}, ref num:{}",
+                packet.dest_module_addr,
                 packet.message_number,
-                transform.new_id
+                packet.reference_number
             );
-            packet.reference_number = transform.new_id;
-            packet.message_number = transform.new_id; //TODO: determine if this is... a good idea
-            packet.checksum = packet.checksum(); //set checksum whoops
-            {
-                let mut lock = packets_to_watch.lock().unwrap_or_else(|e| e.into_inner());
-                // BIOBUZZ FIX: bound the list. Replies that never come back (lost RS485 / I2C frames)
-                // used to accumulate forever and could match a later packet with a reused id.
-                lock.retain(|t| t.new_id != transform.new_id && t.sent_time.elapsed() < std::time::Duration::from_secs(2));
-                lock.push(transform);
-            }
             if to_write.send(packet.into()).is_err() { log::error!("hw write thread gone; dropping SDK packet"); }
         }
     };

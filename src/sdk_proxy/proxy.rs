@@ -7,9 +7,15 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use crate::control::hardware::LynxHub;
 use crate::control::robot::{Interceptor, Robot};
 use crate::sdk_proxy::read_proxy::generate_read_sdk_proxy;
-use crate::sdk_proxy::send_proxy::{generate_write_sdk_proxy, MessageList};
+use crate::sdk_proxy::send_proxy::{generate_write_sdk_proxy, register_packet, MessageList};
 use crate::serialization::packet::{Packet, Packets};
 use crate::threads::timing_analyzer::TimingAnalyzer;
+
+/// Maximum lifetime of an unmatched SDK IdTransform entry.
+/// FTC SDK retransmits after 100 ms, while Blaze's 1-byte wire message counter wraps
+/// in ~190-250 ms at 500 Hz Control Hub bulk reads; expiring at 150 ms prevents stale
+/// SDK entries from surviving into the next wrap cycle.
+pub(crate) const ID_TRANSFORM_TTL: Duration = Duration::from_millis(150);
 
 pub static TIMING_TRACKER: LazyLock<TimingAnalyzer> = LazyLock::new(|| TimingAnalyzer::new());
 pub struct Proxy {
@@ -68,17 +74,57 @@ impl Proxy {
                 } else { continue; }
             }
         }
-        if let Some(pack) = packet {
-            if let Some(wait) = wait {
-                wait.notify_send_packet(&pack);
+        if let Some(mut pack) = packet {
+            // BIOBUZZ FIX: acquire the RS485 gate *before* allocating the wire message number,
+            // rewrite + register the IdTransform here, and arm the gate with the exact wire
+            // `new_id` *before* placing the packet on the send channel. That eliminates the race
+            // where a fast RS485 reply arrived before arming, and lets `read_proxy` match strictly
+            // on `(dest_module_addr, new_id)`.
+            let rs_gen = wait.and_then(|hub| hub.rs485_acquire(&pack));
+            let dest = pack.dest_module_addr;
+            let new_id = register_packet(&self.message_list);
+            let now = Instant::now();
+            let transform = IdTransform {
+                old_id: pack.message_number,
+                new_id,
+                old_pack_id: pack.packet_id,
+                old_pack: pack.clone(),
+                sent_time: now,
+            };
+            log::trace!(
+                "rewriting ftc packet: dest:{}, old ref:{}, old id:{}, new ref:{}",
+                dest,
+                pack.reference_number,
+                pack.message_number,
+                transform.new_id
+            );
+            pack.reference_number = new_id;
+            pack.message_number = new_id;
+            pack.checksum = pack.checksum();
+            {
+                let mut lock = self.ftc_packets.lock().unwrap_or_else(|e| e.into_inner());
+                push_id_transform(&mut lock, transform, now);
+            }
+            if let Some(hub) = wait {
+                hub.rs485_arm(rs_gen, new_id, &pack);
             }
             if let Err(e) = self.sdk_send.send(pack) {
-                // write proxy thread is gone. Behave like a lost packet; the SDK will time out / retransmit.
+                // write proxy thread is gone. Clean up reservations and behave like a lost packet.
+                if let Some(hub) = wait {
+                    hub.rs485_cancel(rs_gen);
+                }
+                self.clear_wire_ref(dest, new_id);
                 log::error!("sdk write proxy gone ({:?}); dropping SDK packet", e);
                 return false;
             }
             true
-        } else {false}
+        } else { false }
+    }
+    /// Evict any stale SDK `IdTransform` for `(module_addr, new_id)` when Blaze allocates
+    /// `new_id` for an internal packet on `module_addr`.
+    pub(crate) fn clear_wire_ref(&self, module_addr: u8, new_id: u8) {
+        let mut lock = self.ftc_packets.lock().unwrap_or_else(|e| e.into_inner());
+        clear_wire_ref_in_list(&mut lock, module_addr, new_id);
     }
     pub fn read(&self, len: usize) -> Vec<u8> {
         let usable = &self.sdk_receive;
@@ -155,4 +201,21 @@ pub struct IdTransform {
     pub old_pack_id: u16,
     pub old_pack: Packet,
     pub sent_time: Instant
+}
+
+/// Insert a new SDK `IdTransform`, pruning expired entries and replacing any earlier
+/// entry on the same destination hub that shares either the same wire `new_id` or the
+/// same SDK `old_id` (e.g., when FTC SDK retransmits after 100 ms).
+pub(crate) fn push_id_transform(list: &mut Vec<IdTransform>, transform: IdTransform, now: Instant) {
+    let dest = transform.old_pack.dest_module_addr;
+    list.retain(|t| {
+        now.saturating_duration_since(t.sent_time) < ID_TRANSFORM_TTL
+            && !(t.old_pack.dest_module_addr == dest
+                && (t.new_id == transform.new_id || t.old_id == transform.old_id))
+    });
+    list.push(transform);
+}
+
+pub(crate) fn clear_wire_ref_in_list(list: &mut Vec<IdTransform>, module_addr: u8, new_id: u8) {
+    list.retain(|t| !(t.new_id == new_id && t.old_pack.dest_module_addr == module_addr));
 }

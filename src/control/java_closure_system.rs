@@ -7,9 +7,10 @@ use jni::errors::Error;
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::{jni_sig, jni_str, Env, JValue};
 use std::{str, thread};
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use jni::sys::{jbyte, jsize};
 use crate::control::hardware::LynxHub;
 use crate::serialization::command_data::CommandData;
@@ -248,6 +249,104 @@ impl JNICrossOctoQuadHandler {
     }
 }
 
+/// Maximum time an in-flight event-driven bulk read may go unanswered before the
+/// watchdog fires a single replacement packet. Well above normal 2 ms RTT and Pinpoint
+/// I2C jitter spikes (10-18 ms), yet recovers quickly instead of stalling permanently.
+pub(crate) const BULK_READ_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(40);
+
+/// Tracks in-flight wire `message_number`s for event-driven bulk reads.
+///
+/// Guarantees both:
+/// 1. **Self-healing:** if an in-flight bulk read goes unanswered for `timeout` (e.g.,
+///    a dropped wire frame), `check_stalled` evicts that slot so the handler fires 1
+///    replacement packet.
+/// 2. **Zero amplification:** a late reply whose `reference_number` is no longer in
+///    `expected_refs` returns `false` from `on_response` so the handler delivers the
+///    fresh data to Java *without* firing an extra bulk read.
+#[derive(Debug)]
+pub(crate) struct BulkReadTracker {
+    target_in_flight: usize,
+    expected_refs: VecDeque<(u8, Instant)>,
+    last_activity: Instant,
+    watchdog_recoveries: u64,
+}
+
+impl BulkReadTracker {
+    pub(crate) fn new(target_in_flight: usize, initial_refs: Vec<u8>, now: Instant) -> Self {
+        let mut expected_refs = VecDeque::with_capacity(target_in_flight.max(1));
+        for r in initial_refs {
+            if expected_refs.len() < target_in_flight.max(1) {
+                expected_refs.push_back((r, now));
+            }
+        }
+        Self {
+            target_in_flight,
+            expected_refs,
+            last_activity: now,
+            watchdog_recoveries: 0,
+        }
+    }
+
+    pub(crate) fn record_sent(&mut self, msg_num: u8, now: Instant) {
+        let cap = self.target_in_flight.max(1);
+        while self.expected_refs.len() >= cap {
+            self.expected_refs.pop_front();
+        }
+        self.expected_refs.push_back((msg_num, now));
+        self.last_activity = now;
+    }
+
+    /// Record an incoming bulk-read response with `ref_num`.
+    /// Returns `true` if it matched an expected in-flight slot (caller should fire 1
+    /// replacement), or `false` if it was a late/untracked response (do NOT re-arm).
+    pub(crate) fn on_response(&mut self, ref_num: u8, now: Instant) -> bool {
+        if let Some(pos) = self.expected_refs.iter().position(|&(r, _)| r == ref_num) {
+            self.expected_refs.remove(pos);
+            self.last_activity = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Check whether an in-flight slot has gone unanswered for at least `timeout`.
+    /// Returns `Some(dropped_refs)` when the caller should fire 1 replacement bulk read.
+    pub(crate) fn check_stalled(&mut self, now: Instant, timeout: Duration) -> Option<Vec<u8>> {
+        if self.target_in_flight == 0 {
+            return None;
+        }
+        if let Some(&(oldest_ref, oldest_sent)) = self.expected_refs.front() {
+            if now.saturating_duration_since(oldest_sent) >= timeout {
+                self.expected_refs.pop_front();
+                self.watchdog_recoveries += 1;
+                self.last_activity = now;
+                return Some(vec![oldest_ref]);
+            }
+        }
+        if self.expected_refs.len() < self.target_in_flight
+            && now.saturating_duration_since(self.last_activity) >= timeout
+        {
+            self.watchdog_recoveries += 1;
+            self.last_activity = now;
+            return Some(vec![]);
+        }
+        None
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.expected_refs.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.expected_refs.len()
+    }
+
+    pub(crate) fn recoveries(&self) -> u64 {
+        self.watchdog_recoveries
+    }
+}
+
 pub struct JNICrossBulkReadHandler {
     bulk_data_tx: Sender<LynxGetBulkDataResponseData>,
     resend_rx: Receiver<bool>,
@@ -255,9 +354,10 @@ pub struct JNICrossBulkReadHandler {
     datas: usize,
     hub: &'static LynxHub,
     scheduled: bool,
+    tracker: BulkReadTracker,
 }
-impl BulkReadHandler for JNICrossBulkReadHandler {
-    fn update(&mut self, robot: &Robot, data: &LynxGetBulkDataResponseData) {
+impl JNICrossBulkReadHandler {
+    fn handle_response(&mut self, data: &LynxGetBulkDataResponseData, ref_num: Option<u8>) {
         if self.datas < 5 {
             log::info!("got a br data! {}", self.datas)
         }
@@ -269,16 +369,65 @@ impl BulkReadHandler for JNICrossBulkReadHandler {
             log::info!("snapshot tx null!!! stopping bulk reads... {}", it);
             self.sending = false;
         }
-        if self.sending && !self.scheduled {
-            self.hub.send_bulk_read();
+        if !self.sending {
+            self.tracker.clear();
+        } else if !self.scheduled {
+            let now = Instant::now();
+            let should_rearm = match ref_num {
+                Some(r) => self.tracker.on_response(r, now),
+                None => true,
+            };
+            if should_rearm {
+                let next_ref = self.hub.send_bulk_read_tracked();
+                self.tracker.record_sent(next_ref, now);
+            } else {
+                log::debug!(
+                    "bulk read: ignoring late/untracked ref {:?} for re-arm on hub {}",
+                    ref_num,
+                    self.hub.module.module_addr,
+                );
+            }
         }
         self.datas += 1;
+    }
+}
+impl BulkReadHandler for JNICrossBulkReadHandler {
+    fn update(&mut self, _robot: &Robot, data: &LynxGetBulkDataResponseData) {
+        self.handle_response(data, None);
+    }
+    fn update_with_ref(&mut self, _robot: &Robot, data: &LynxGetBulkDataResponseData, ref_num: u8) {
+        self.handle_response(data, Some(ref_num));
+    }
+    fn check_watchdog(&mut self, _robot: &Robot, now: Instant) {
+        if self.scheduled || !self.sending {
+            return;
+        }
+        handle_keep_sending(&self.resend_rx, &mut self.sending);
+        if !Robot::is_running().load(std::sync::atomic::Ordering::SeqCst) {
+            self.sending = false;
+        }
+        if !self.sending {
+            self.tracker.clear();
+            return;
+        }
+        if let Some(dropped) = self.tracker.check_stalled(now, BULK_READ_WATCHDOG_TIMEOUT) {
+            let next_ref = self.hub.send_bulk_read_tracked();
+            self.tracker.record_sent(next_ref, now);
+            log::warn!(
+                "bulk read watchdog: hub {} stalled >= {} ms (dropped refs: {:?}, recovery #{}); re-fired ref {}",
+                self.hub.module.module_addr,
+                BULK_READ_WATCHDOG_TIMEOUT.as_millis(),
+                dropped,
+                self.tracker.recoveries(),
+                next_ref,
+            );
+        }
     }
 }
 impl JNICrossBulkReadHandler {
     pub fn put_on_robot(robot: &mut Robot, is_ctrl: bool, orders: &mut Vec<Order>) -> Option<()> {
         let ctrl = if is_ctrl { "chub" } else { "exhub" };
-        let num = robot.get_property(&format!("attachBulkRead{}", ctrl))?
+        let num: usize = robot.get_property(&format!("attachBulkRead{}", ctrl))?
             .parse().unwrap_or(1);
         let callback_name = robot.get_property(&format!("bulkReadCallbackName{}", ctrl))?;
         log::info!("running jni put on robot: {:?}, {:?}",
@@ -291,6 +440,7 @@ impl JNICrossBulkReadHandler {
 
         log::info!("get prop {}: {:?}", format!("bulkReadUpdateFreq{}", ctrl), robot.get_property(&format!("bulkReadUpdateFreq{}", ctrl)));
         let allowed = is_ctrl || (HUB_1.get().map(|it| it.is_over_rs.is_none()) == Some(true));
+        let mut initial_refs = Vec::with_capacity(num);
         let sched = if let Some(freq) = robot.get_property(&format!("bulkReadUpdateFreq{}", ctrl)) && allowed {
             let micros: u64 = freq.parse().unwrap_or(5_000);//5 ms default
             log::info!("setting up scheduled bulk reads ch:{}, {} micros", is_ctrl, micros);
@@ -302,24 +452,25 @@ impl JNICrossBulkReadHandler {
         } else {
             log::info!("firing bulk reads!");
             for _ in 0..num {
-                hub.send_bulk_read();
+                initial_refs.push(hub.send_bulk_read_tracked());
                 thread::sleep(Duration::from_millis(1)); //start them staggered
             }
             false
         };
 
-        let handler = Self::new(callback_name, robot, hub, sched);
+        let handler = Self::new(callback_name, robot, hub, sched, if sched { 0 } else { num }, initial_refs);
         if is_ctrl {robot.add_hub_0_handler(handler)} else {robot.add_hub_1_handler(handler)};
         Some(())
     }
-    fn new(name: String, robot: &mut Robot, hub: &'static LynxHub, scheduled: bool) -> Self {
+    fn new(name: String, robot: &mut Robot, hub: &'static LynxHub, scheduled: bool, target_in_flight: usize, initial_refs: Vec<u8>) -> Self {
         log::info!("creating new jni cross handler! (br)");
         let (bulk_data_tx, bulk_data_rx) = unbounded();
         let (resend_tx, resend_rx) = unbounded();
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
         spawn_java_thread(name, resend_tx, bulk_data_rx, kill_rx);
-        Self { bulk_data_tx, resend_rx, sending: true, datas: 0, hub, scheduled }
+        let tracker = BulkReadTracker::new(target_in_flight, initial_refs, Instant::now());
+        Self { bulk_data_tx, resend_rx, sending: true, datas: 0, hub, scheduled, tracker }
     }
 }
 fn handle_keep_sending(resend_rx: &Receiver<bool>, sending: &mut bool) {
@@ -416,4 +567,86 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
             }
     }
     log::info!("java thread returning dc: {:?}/{:?}", kill_rx.try_recv(), data_rx.try_recv());
+}
+
+#[cfg(test)]
+mod bulk_read_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn normal_ping_pong_maintains_single_in_flight() {
+        let t0 = Instant::now();
+        let mut tracker = BulkReadTracker::new(1, vec![10], t0);
+        assert_eq!(tracker.in_flight(), 1);
+
+        let t1 = t0 + Duration::from_millis(2);
+        assert!(tracker.on_response(10, t1));
+        assert_eq!(tracker.in_flight(), 0);
+        tracker.record_sent(11, t1);
+        assert_eq!(tracker.in_flight(), 1);
+        assert!(tracker.check_stalled(t1 + Duration::from_millis(20), BULK_READ_WATCHDOG_TIMEOUT).is_none());
+    }
+
+    #[test]
+    fn watchdog_recovers_dropped_packet_and_late_reply_does_not_amplify() {
+        let t0 = Instant::now();
+        let mut tracker = BulkReadTracker::new(1, vec![10], t0);
+
+        // Not stalled before 40 ms.
+        assert!(tracker.check_stalled(t0 + Duration::from_millis(39), BULK_READ_WATCHDOG_TIMEOUT).is_none());
+
+        // Stalled at 40 ms -> recover once with ref 11.
+        let t_recover = t0 + Duration::from_millis(40);
+        assert_eq!(
+            tracker.check_stalled(t_recover, BULK_READ_WATCHDOG_TIMEOUT),
+            Some(vec![10])
+        );
+        tracker.record_sent(11, t_recover);
+        assert_eq!(tracker.in_flight(), 1);
+        assert_eq!(tracker.recoveries(), 1);
+
+        // Late reply for dropped ref 10 arrives at 45 ms -> MUST return false so caller
+        // does not fire an extra packet and amplify 1 -> 2 in flight.
+        let t_late = t0 + Duration::from_millis(45);
+        assert!(!tracker.on_response(10, t_late));
+        assert_eq!(tracker.in_flight(), 1);
+
+        // Expected reply for ref 11 arrives -> returns true, advances to ref 12.
+        let t_ok = t0 + Duration::from_millis(47);
+        assert!(tracker.on_response(11, t_ok));
+        tracker.record_sent(12, t_ok);
+        assert_eq!(tracker.in_flight(), 1);
+    }
+
+    #[test]
+    fn two_packet_pipeline_recovers_single_stalled_slot() {
+        let t0 = Instant::now();
+        let mut tracker = BulkReadTracker::new(2, vec![10, 11], t0);
+
+        // Slot 11 keeps completing while slot 10 is lost.
+        let t1 = t0 + Duration::from_millis(10);
+        assert!(tracker.on_response(11, t1));
+        tracker.record_sent(12, t1);
+        let t2 = t0 + Duration::from_millis(25);
+        assert!(tracker.on_response(12, t2));
+        tracker.record_sent(13, t2);
+        assert_eq!(tracker.in_flight(), 2);
+
+        // At t0 + 40 ms, slot 10 is aged out even though slot 13 is fresh.
+        let t3 = t0 + Duration::from_millis(40);
+        assert_eq!(
+            tracker.check_stalled(t3, BULK_READ_WATCHDOG_TIMEOUT),
+            Some(vec![10])
+        );
+        tracker.record_sent(14, t3);
+        assert_eq!(tracker.in_flight(), 2);
+        assert_eq!(tracker.recoveries(), 1);
+    }
+
+    #[test]
+    fn zero_target_never_fires_watchdog() {
+        let t0 = Instant::now();
+        let mut tracker = BulkReadTracker::new(0, vec![], t0);
+        assert!(tracker.check_stalled(t0 + Duration::from_secs(1), BULK_READ_WATCHDOG_TIMEOUT).is_none());
+    }
 }

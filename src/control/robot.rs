@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::thread::sleep;
-use std::time::Duration;
-use crossbeam_channel::{Sender, Receiver, select, unbounded, never};
+use std::time::{Duration, Instant};
+use crossbeam_channel::{Sender, Receiver, select, unbounded, never, tick};
 use crate::{catch, get_prop, get_property_channels, get_property_names, properties_contains, put_prop, reset_properties};
 use crate::control::gamepad::Gamepad;
 use crate::control::hardware::{LynxHub};
@@ -116,8 +116,9 @@ impl Robot {
         thread::spawn(move || {
             catch(move || {
                 let robot = arc_self;
+                let watchdog_tick = tick(Duration::from_millis(20));
                 while Self::is_running().load(Ordering::SeqCst) {
-                    robot.run()
+                    robot.run(&watchdog_tick)
                 }
                 log::info!("main robot thread exited!")
             }, "main robot thread")
@@ -144,9 +145,14 @@ impl Robot {
             }
         });
     }
-    fn run(&self) {
+    fn run(&self, watchdog_tick: &Receiver<Instant>) {
         let never = never();
         select! {
+            recv(watchdog_tick) -> msg => {
+                if let Ok(now) = msg {
+                    self.check_watchdogs(now);
+                }
+            }
             recv(self.target_receiver.as_ref().unwrap()) -> msg => {
                 log::trace!("got new target");
                 let data: Box<dyn ThreadSafe> = msg.unwrap();
@@ -226,7 +232,27 @@ impl Robot {
             }
         }
     }
+    fn check_watchdogs(&self, now: Instant) {
+        if !Self::is_running().load(Ordering::SeqCst) {
+            return;
+        }
+        for x in 0..self.hub_0_handlers.len() {
+            Self::catch_user_function(
+                || self.hub_0_handlers[x].lock().unwrap_or_else(|e| e.into_inner()).check_watchdog(self, now),
+                || format!("hub 0 watchdog {}", x),
+                &self.telemetry,
+            );
+        }
+        for x in 0..self.hub_1_handlers.len() {
+            Self::catch_user_function(
+                || self.hub_1_handlers[x].lock().unwrap_or_else(|e| e.into_inner()).check_watchdog(self, now),
+                || format!("hub 1 watchdog {}", x),
+                &self.telemetry,
+            );
+        }
+    }
     fn handle_packet(&self, data: Packet) {
+        let ref_num = data.reference_number;
         match &data.payload_data {
             //Ack(_) => {/*ignore this. that's literally the _entire_ point of this project*/},
             _ => {
@@ -238,7 +264,7 @@ impl Robot {
                     }
                     Some(it) => {
                         for x in 0..self.hub_0_handlers.len() {
-                            Self::catch_user_function(|| self.hub_0_handlers[x].lock().expect("failed to lock hub0 handler").update(&self, &it),
+                            Self::catch_user_function(|| self.hub_0_handlers[x].lock().expect("failed to lock hub0 handler").update_with_ref(&self, &it, ref_num),
                                                       || format!("hub 0 handler {}", x), &self.telemetry);
                         }
                         None
@@ -268,7 +294,7 @@ impl Robot {
                     }
                     Some(it) => {
                         for x in 0..self.hub_1_handlers.len() {
-                            Self::catch_user_function(|| self.hub_1_handlers[x].lock().expect("failed to lock hub1 handler").update(&self, &it),
+                            Self::catch_user_function(|| self.hub_1_handlers[x].lock().expect("failed to lock hub1 handler").update_with_ref(&self, &it, ref_num),
                                                       || format!("hub 1 handler {}", x), &self.telemetry);
                         }
                         None
@@ -392,6 +418,10 @@ pub trait GamepadHandler: Send + UnwindSafe {
 }
 pub trait BulkReadHandler: Send + UnwindSafe {
     fn update(&mut self, robot: &Robot, data: &LynxGetBulkDataResponseData);
+    fn update_with_ref(&mut self, robot: &Robot, data: &LynxGetBulkDataResponseData, _ref_num: u8) {
+        self.update(robot, data);
+    }
+    fn check_watchdog(&mut self, _robot: &Robot, _now: Instant) {}
 }
 pub trait PropertyHandler: Send + UnwindSafe {
     fn update(&mut self, robot: &Robot, key: &str, value: &str);

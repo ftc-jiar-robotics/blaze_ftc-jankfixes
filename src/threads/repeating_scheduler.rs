@@ -41,7 +41,7 @@ impl RepeatingScheduler {
 	pub fn kill_and_wait(&mut self) {
 		log::info!("rep scheduler shutting down...");
 		let _ = self.current_kill_channel.send(());
-		let _ = self.current_kill_confirm_channel.recv();
+		let _ = self.current_kill_confirm_channel.recv_timeout(Duration::from_millis(200));
 		let (tx, rx) = unbounded();
 		self.current_kill_channel = tx;
 		self.current_kill_confirm_channel = rx;

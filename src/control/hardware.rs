@@ -1,11 +1,8 @@
 use std::cmp::PartialEq;
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicPtr, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
-use atomptr::AtomPtr;
-use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
-use num_traits::real::Real;
-use wait_on_address::AtomicWait;
+use crossbeam_channel::{Receiver, Sender};
 use crate::control::hardware::Direction::{Backwards, Forwards};
 use crate::sdk_proxy::proxy::Proxy;
 use crate::serialization::command::Command::LynxCommand;
@@ -24,6 +21,142 @@ use crate::serialization::command::Command;
 pub static DO_MOTOR_CACHING: AtomicBool = AtomicBool::new(true);
 pub static MOTOR_CACHING_THRESHOLD: AtomicU32 = AtomicU32::new(50);
 type Data = LynxGetBulkDataResponseData;
+/// Maximum time a sender waits on the RS485 bus for a reply to the currently
+/// outstanding packet before logging a lockout timeout and taking the bus.
+pub(crate) const RS485_LOCKOUT_TIMEOUT: Duration = Duration::from_millis(25);
+
+/// Serializes half-duplex RS485 transactions to an Expansion Hub by tracking the
+/// exact wire `message_number` currently awaiting a reply. Late or unsolicited
+/// responses from an earlier timed-out packet do NOT release the bus prematurely.
+#[derive(Debug)]
+pub(crate) struct Rs485Gate {
+    state: Mutex<Rs485State>,
+    cv: Condvar,
+}
+
+#[derive(Debug)]
+struct Rs485State {
+    busy: bool,
+    outstanding_msg: Option<u8>,
+    generation: u64,
+    since: Instant,
+    last_packet: (Packet, Instant),
+    last_packet_rec: (Packet, Instant),
+}
+
+impl Rs485Gate {
+    pub(crate) fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            state: Mutex::new(Rs485State {
+                busy: false,
+                outstanding_msg: None,
+                generation: 0,
+                since: now,
+                last_packet: (Packet::null(), now),
+                last_packet_rec: (Packet::null(), now),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Wait until the RS485 bus is idle (or the current transaction exceeds `timeout`),
+    /// then reserve the bus and return a generation token.
+    ///
+    /// If `arm_msg` is `Some(msg)`, the gate is immediately armed for that wire
+    /// `message_number`. Otherwise the caller must call `arm(gen, msg, pack)` before
+    /// placing bytes on the wire (or `cancel(gen)` if sending fails).
+    pub(crate) fn acquire(&self, us: &Packet, arm_msg: Option<u8>, timeout: Duration) -> u64 {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.busy {
+            let elapsed = st.since.elapsed();
+            if elapsed >= timeout {
+                log::info!(
+                    "RS485 lockout: msg {:?} timed out after {} ms; us: {}, last packet: {}, last rec: {} ({} ms ago)",
+                    st.outstanding_msg,
+                    elapsed.as_millis(),
+                    us,
+                    st.last_packet.0,
+                    st.last_packet_rec.0,
+                    st.last_packet_rec.1.elapsed().as_millis(),
+                );
+                break;
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            let (guard, _) = self
+                .cv
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        let now = Instant::now();
+        st.busy = true;
+        st.outstanding_msg = arm_msg;
+        st.generation = st.generation.wrapping_add(1);
+        st.since = now;
+        if arm_msg.is_some() {
+            st.last_packet = (us.clone(), now);
+        }
+        st.generation
+    }
+
+    /// Arm a previously acquired reservation with the final wire `message_number`
+    /// right before handing the packet to the serial write thread.
+    pub(crate) fn arm(&self, generation: u64, msg_num: u8, pack: &Packet) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.generation == generation && st.busy {
+            log::trace!("rs485: arm(gen={}, msg={})", generation, msg_num);
+            let now = Instant::now();
+            st.outstanding_msg = Some(msg_num);
+            st.since = now;
+            st.last_packet = (pack.clone(), now);
+        }
+    }
+
+    /// Release a reservation (e.g., if sending failed before hitting the wire).
+    pub(crate) fn cancel(&self, generation: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.generation == generation && st.busy {
+            st.busy = false;
+            st.outstanding_msg = None;
+            self.cv.notify_one();
+        }
+    }
+
+    /// Release the gate if `msg_num` is the currently armed outstanding packet.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_msg(&self, msg_num: u8) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.busy && st.outstanding_msg == Some(msg_num) {
+            st.busy = false;
+            st.outstanding_msg = None;
+            self.cv.notify_one();
+        }
+    }
+
+    /// Notify the gate of a packet received from this RS485 hub.
+    /// Returns `true` if `pack.reference_number` matched the outstanding request and
+    /// released the bus; returns `false` for late or unsolicited packets.
+    pub(crate) fn notify_receive(&self, pack: &Packet) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_packet_rec = (pack.clone(), Instant::now());
+        if st.busy && st.outstanding_msg == Some(pack.reference_number) {
+            log::trace!("rs485: response ref:{} matched outstanding", pack.reference_number);
+            st.busy = false;
+            st.outstanding_msg = None;
+            self.cv.notify_one();
+            true
+        } else {
+            log::debug!(
+                "rs485: response ref:{} matches no outstanding packet ({:?}) (late or unsolicited)",
+                pack.reference_number,
+                st.outstanding_msg,
+            );
+            false
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct LynxHub {
     pub module: Module,
@@ -32,13 +165,10 @@ pub struct LynxHub {
     motor_directions: [AtomicBool; 4],
     motor_zero_power_behaviors: [AtomicU8; 4],
     motor_modes: [AtomicU8; 4],
-    pub(crate) is_over_rs: Option<(Sender<()>, Receiver<()>)>,
+    pub(crate) is_over_rs: Option<Rs485Gate>,
     pub sender: Sender<Packets>,
     pub sdk_proxy: UnderlyingHw,
     pub receiver: Receiver<Packet>,
-    last_packet: AtomPtr<(Packet, Instant)>,
-    last_packet_rec: AtomPtr<(Packet, Instant)>,
-    last_lockout_reset: AtomPtr<Instant>,
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -61,8 +191,6 @@ impl Direction {
 
 impl LynxHub {
     pub fn new(module: Module, out: Sender<Packets>, sdk_proxy: UnderlyingHw, receiver: Receiver<Packet>, is_over_rs: bool) -> LynxHub {
-        let bd = bounded(1);
-        bd.0.send(()).unwrap();
         LynxHub {
             module,
             last_motor_powers: [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
@@ -72,13 +200,7 @@ impl LynxHub {
             receiver,
             motor_zero_power_behaviors: [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)],
             motor_modes: [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)],
-            is_over_rs: match is_over_rs {
-                true => {Some(bd)}
-                false => {None}
-            },
-            last_packet: AtomPtr::new((Packet::null(), Instant::now())),
-            last_packet_rec: AtomPtr::new((Packet::null(), Instant::now())),
-            last_lockout_reset: AtomPtr::new(Instant::now()),
+            is_over_rs: if is_over_rs { Some(Rs485Gate::new()) } else { None },
         }
     }
     pub fn get_motor_direction(&self, motor: usize) -> Direction {
@@ -107,53 +229,39 @@ impl LynxHub {
             }
         } else { None }
     }
-    pub fn notify_receive_packet(&'static self, pack: &Packet) {
-        if let Some(w) = &self.is_over_rs {
-            if w.0.is_full() {
-                log::info!("already have data in rs485 unblocker!")
-            } else {
-                let _ = w.0.try_send(());
-            }
-            log::trace!("notify all called! is full? {}", w.0.is_full());
-            self.last_packet_rec.swap((pack.clone(), Instant::now()));
+    pub(crate) fn rs485_acquire(&self, pck: &Packet) -> Option<u64> {
+        self.is_over_rs
+            .as_ref()
+            .map(|gate| gate.acquire(pck, None, RS485_LOCKOUT_TIMEOUT))
+    }
+    pub(crate) fn rs485_arm(&self, generation: Option<u64>, msg_num: u8, pck: &Packet) {
+        if let (Some(gate), Some(g)) = (&self.is_over_rs, generation) {
+            gate.arm(g, msg_num, pck);
         }
     }
-    pub fn notify_send_packet(&'static self, pck: &Packet) {
-        if let Some(w) = &self.is_over_rs {
-            log::trace!("maybe going to wait on rs485, nm:{}, data:{}", pck.message_number, pck.payload_data);
-            // BIOBUZZ FIX (RS485 livelock): this used to stamp `last_lockout_reset = now` on *every*
-            // timeout and then recurse if the previous stamp was < 25 ms old. Two senders timing out
-            // (e.g. Blaze motor write + SDK-proxied GetADC) kept refreshing each other's window and
-            // retried forever (862x in one log), starving the Control Hub's I2C (Pinpoint) until the
-            // RC app watchdog relaunched. Now: bounded loop, and the stamp only moves when a sender
-            // actually force-proceeds onto the line.
-            const MAX_WAITS: u32 = 3;
-            let mut waits = 0u32;
-            loop {
-                match w.1.recv_timeout(Duration::from_millis(25)) {
-                    Ok(_) => break,
-                    Err(it) => {
-                        waits += 1;
-                        let forced_recently = self.last_lockout_reset.get_ref().elapsed().as_millis() <= 25;
-                        if forced_recently && waits < MAX_WAITS {
-                            log::debug!("rs485 line recently force-used; waiting again ({}/{}) check:{}", waits, MAX_WAITS, pck.checksum);
-                            continue;
-                        }
-                        self.last_lockout_reset.swap(Instant::now());
-                        let last = self.last_packet.get_ref();
-                        let last_rec = self.last_packet_rec.get_ref();
-                        log::info!("RS485 lockout timeout ({}), us: {}, last packet: {}, elapsed: {} ms, last packet rec: {}, elapsed: {}; continuing after {} waits. check:{}", it, pck, last.0, last.1.elapsed().as_millis(), last_rec.0, last_rec.1.elapsed().as_millis(), waits, pck.checksum);
-                        break; //Just continue. The packet will be written to the line.
-                    }
-                }
-            }
-            log::trace!("done waiting on rs485, nm:{}", pck.message_number);
-            self.last_packet.swap((pck.clone(), Instant::now()));
+    pub(crate) fn rs485_cancel(&self, generation: Option<u64>) {
+        if let (Some(gate), Some(g)) = (&self.is_over_rs, generation) {
+            gate.cancel(g);
+        }
+    }
+    #[allow(dead_code)]
+    pub(crate) fn rs485_cancel_msg(&self, msg_num: u8) {
+        if let Some(gate) = &self.is_over_rs {
+            gate.cancel_msg(msg_num);
+        }
+    }
+    pub fn notify_receive_packet(&'static self, pack: &Packet) {
+        if let Some(gate) = &self.is_over_rs {
+            gate.notify_receive(pack);
         }
     }
     fn prepare_send_packet(&'static self, mut packet: Packet) -> (Packet, u8) {
         let proxy = self.get_proxy();
         let num = register_packet(&proxy.message_list);
+        // BIOBUZZ FIX: evict any stale SDK IdTransform on this hub sharing the newly
+        // allocated wire message_number so an orphaned SDK request can never steal
+        // the response to this Blaze packet.
+        proxy.clear_wire_ref(self.module.module_addr, num);
         packet.message_number = num;
         packet.reference_number = num;
         packet.checksum = packet.checksum();
@@ -161,20 +269,40 @@ impl LynxHub {
     }
     pub fn send_prepared_packet(&'static self, packet: Packet) {
         log::trace!("waiting for packet: d:{} --- {}", packet.dest_module_addr, packet);
-        self.notify_send_packet(&packet);
+        let rs_gen = self
+            .is_over_rs
+            .as_ref()
+            .map(|gate| gate.acquire(&packet, Some(packet.message_number), RS485_LOCKOUT_TIMEOUT));
         log::trace!("done waiting for packet: {:?}", packet.dest_module_addr);
-        if let Err(e) = self.sender.send(packet.into()) { log::error!("hub write thread gone, dropping packet: {:?}", e); }
+        if let Err(e) = self.sender.send(packet.into()) {
+            self.rs485_cancel(rs_gen);
+            log::error!("hub write thread gone, dropping packet: {:?}", e);
+        }
     }
     pub fn send_packet(&'static self, packet: Packet) -> u8 {
-        let (packet, num) = self.prepare_send_packet(packet);
-        self.send_prepared_packet(packet);
-        num
+        if self.is_over_rs.is_some() {
+            let rs_gen = self.rs485_acquire(&packet);
+            let (packet, num) = self.prepare_send_packet(packet);
+            self.rs485_arm(rs_gen, num, &packet);
+            if let Err(e) = self.sender.send(packet.into()) {
+                self.rs485_cancel(rs_gen);
+                log::error!("hub write thread gone, dropping packet: {:?}", e);
+            }
+            num
+        } else {
+            let (packet, num) = self.prepare_send_packet(packet);
+            if let Err(e) = self.sender.send(packet.into()) {
+                log::error!("hub write thread gone, dropping packet: {:?}", e);
+            }
+            num
+        }
     }
 
     fn prepare_send_packets(&'static self, packets: &mut Packets) {
         let proxy = self.get_proxy();
         let num = register_packets(&proxy.message_list, packets.len() as u8);
         for i in 0..packets.len() {
+            proxy.clear_wire_ref(self.module.module_addr, num[i]);
             packets[i].message_number = num[i];
             packets[i].reference_number = num[i];
             packets[i].checksum = packets[i].checksum();
@@ -278,8 +406,12 @@ impl LynxHub {
         self.send_lynx_packet(lynx_command);
     }
     pub fn send_bulk_read(&'static self) {
+        let _ = self.send_bulk_read_tracked();
+    }
+    /// Send a bulk read command and return the wire `message_number` its response will echo in `reference_number`.
+    pub fn send_bulk_read_tracked(&'static self) -> u8 {
         let lynx_command = LynxGetBulkDataCommand(LynxGetBulkDataCommandData {});
-        self.send_lynx_packet(lynx_command);
+        self.send_lynx_packet(lynx_command)
     }
     pub fn set_direction(&self, motor: u8, direction: Direction) {
         self.motor_directions[motor as usize].store(direction == Forwards, Ordering::SeqCst);
@@ -356,5 +488,115 @@ impl LynxHub {
     }
     pub fn set_motor_mode_inner_(&self, motor: u8, mm: DcMotorRunMode) {
         self.motor_modes[motor as usize].store(mm as u8, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod rs485_gate_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+    use crate::serialization::commands::AckData;
+
+    fn ack_packet(src: u8, ref_num: u8) -> Packet {
+        Packet::new_full(
+            Command::Ack(AckData { attention_required: false }),
+            0,
+            src,
+            ref_num,
+            1,
+        )
+    }
+
+    #[test]
+    fn late_or_unsolicited_reply_does_not_release_gate() {
+        let gate = Arc::new(Rs485Gate::new());
+        let p1 = Packet::null();
+        let gen1 = gate.acquire(&p1, None, Duration::from_millis(50));
+        gate.arm(gen1, 10, &p1);
+
+        // Wrong reference number (late reply to msg 9) must NOT release the gate.
+        assert!(!gate.notify_receive(&ack_packet(2, 9)));
+        {
+            let st = gate.state.lock().unwrap();
+            assert!(st.busy);
+            assert_eq!(st.outstanding_msg, Some(10));
+        }
+
+        // Matching reference number releases the gate immediately.
+        assert!(gate.notify_receive(&ack_packet(2, 10)));
+        {
+            let st = gate.state.lock().unwrap();
+            assert!(!st.busy);
+            assert_eq!(st.outstanding_msg, None);
+        }
+    }
+
+    #[test]
+    fn cancel_and_cancel_msg_respect_generation_and_msg() {
+        let gate = Rs485Gate::new();
+        let p = Packet::null();
+
+        let g1 = gate.acquire(&p, None, Duration::from_millis(50));
+        gate.arm(g1, 20, &p);
+        assert!(!gate.notify_receive(&ack_packet(2, 19)));
+        gate.cancel_msg(19);
+        assert!(gate.state.lock().unwrap().busy);
+        gate.cancel_msg(20);
+        assert!(!gate.state.lock().unwrap().busy);
+
+        let g2 = gate.acquire(&p, Some(21), Duration::from_millis(50));
+        // Stale generation cancel must not release g2.
+        gate.cancel(g1);
+        assert!(gate.state.lock().unwrap().busy);
+        gate.cancel(g2);
+        assert!(!gate.state.lock().unwrap().busy);
+    }
+
+    #[test]
+    fn timeout_takeover_serializes_concurrent_waiters() {
+        let gate = Arc::new(Rs485Gate::new());
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(30);
+
+        // Sender 1 acquires & arms msg 10, whose reply is lost.
+        let g1 = gate.acquire(&Packet::null(), Some(10), timeout);
+        assert!(g1 > 0);
+
+        // Spawn two concurrent waiters; whichever wins after the 30 ms timeout holds
+        // the bus for 20 ms before its reply arrives. Their active windows MUST NOT overlap.
+        let spawn_waiter = |gate: Arc<Rs485Gate>, msg: u8| {
+            thread::spawn(move || {
+                let _g = gate.acquire(&Packet::null(), Some(msg), timeout);
+                let acquired = Instant::now();
+                thread::sleep(Duration::from_millis(20));
+                let released = Instant::now();
+                assert!(gate.notify_receive(&ack_packet(2, msg)));
+                (acquired, released)
+            })
+        };
+
+        let t2 = spawn_waiter(gate.clone(), 11);
+        let t3 = spawn_waiter(gate.clone(), 12);
+
+        let (a2, r2) = t2.join().unwrap();
+        let (a3, r3) = t3.join().unwrap();
+
+        let (first_acq, first_rel, second_acq) = if a2 <= a3 {
+            (a2, r2, a3)
+        } else {
+            (a3, r3, a2)
+        };
+        assert!(
+            first_acq.duration_since(t0) >= Duration::from_millis(25),
+            "first waiter timed out too early: {:?}",
+            first_acq.duration_since(t0)
+        );
+        assert!(
+            second_acq >= first_rel,
+            "second waiter barged in before first finished: first_rel={:?}, second_acq={:?}",
+            first_rel.duration_since(t0),
+            second_acq.duration_since(t0)
+        );
     }
 }
